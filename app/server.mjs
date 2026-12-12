@@ -40,6 +40,15 @@ const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || '';
 const TYPESAFE_API_KEY = process.env.TYPESAFE_API_KEY || '';
 const STT_MODEL = process.env.ELEVENLABS_STT_MODEL || DEFAULT_STT_MODEL;
 const JEV_MODEL = process.env.JEV_MODEL || 'jev-latest';
+// Self-hosted card (Kev + Parakeet + emotion, ~/projects/sorter-card): set SORTER_URL and SORTER_KEY to
+// use it. Decisions then go to the card's Jev-compatible /v1/systemone (Kev) instead of api.typesafe.ai,
+// speech to text to its Parakeet (POST /api/stt, per phrase) instead of ElevenLabs realtime, and
+// POST /api/emotion is available. ElevenLabs still speaks the replies when its key is set.
+const SORTER_URL = (process.env.SORTER_URL || '').replace(/\/+$/, '');
+const SORTER_KEY = process.env.SORTER_KEY || '';
+const SORTER = Boolean(SORTER_URL && SORTER_KEY);
+const KEV_MODEL = process.env.KEV_MODEL || 'kev-latest';
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_BODY_BYTES = 1_000_000;
 // The voice follows the visitor's locale (voice-locale.mjs, voices.json; Elowen is the fallback).
 // Locally there is no Cloudflare country: an X-Debug-Country header or VOICE_DEBUG_COUNTRY stands
@@ -133,7 +142,58 @@ async function createSttToken(res) {
   send(res, 200, { token: body.token, model: STT_MODEL });
 }
 
+async function card(path, body, contentType = 'application/json') {
+  const started = performance.now();
+  const upstream = await fetch(SORTER_URL + path, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${SORTER_KEY}`, 'content-type': contentType, 'user-agent': 'voice-builder' },
+    body,
+  });
+  const out = await upstream.json().catch(() => ({}));
+  return { ok: upstream.ok, status: upstream.status, out, ms: Math.round(performance.now() - started) };
+}
+
+async function readRaw(req, limit) {
+  const parts = [];
+  let n = 0;
+  for await (const part of req) {
+    n += part.length;
+    if (n > limit) throw httpError(413, `Body over ${limit} bytes`);
+    parts.push(part);
+  }
+  return Buffer.concat(parts);
+}
+
+// POST /api/stt: one phrase of audio (audio/wav) → { text } from Parakeet on the card.
+async function transcribe(req, res) {
+  if (!SORTER) return send(res, 503, { error: 'SORTER_URL / SORTER_KEY are empty in .env' });
+  const type = req.headers['content-type'] || '';
+  if (!type.startsWith('audio/')) throw httpError(415, 'Expected an audio/* body');
+  const r = await card('/v1/audio/transcriptions', await readRaw(req, MAX_AUDIO_BYTES), type);
+  if (!r.ok) return send(res, 502, { error: `Speech to text failed (${r.status})`, detail: r.out, ms: r.ms });
+  send(res, 200, { text: r.out.text ?? '', ms: r.ms });
+}
+
+// POST /api/emotion: { input, model: 'ekman' | 'goemotions' } → label scores, highest first.
+async function emotion(req, res) {
+  if (!SORTER) return send(res, 503, { error: 'SORTER_URL / SORTER_KEY are empty in .env' });
+  const { input, model = 'ekman' } = await readJson(req);
+  if (typeof input !== 'string' || !input.trim() || !['ekman', 'goemotions'].includes(model))
+    throw httpError(400, "Expected { input, model: 'ekman' | 'goemotions' }");
+  const r = await card('/v1/emotion', JSON.stringify({ model, input }));
+  if (!r.ok) return send(res, 502, { error: `Emotion request failed (${r.status})`, detail: r.out, ms: r.ms });
+  send(res, 200, { model, scores: r.out.results?.[0] ?? {}, ms: r.ms });
+}
+
 async function decide(req, res) {
+  if (SORTER) {
+    const { state, questions } = await readJson(req);
+    if (state === undefined || !questions || typeof questions !== 'object')
+      throw httpError(400, 'Expected { state, questions }');
+    const r = await card('/v1/systemone', JSON.stringify({ model: KEV_MODEL, state, questions }));
+    if (!r.ok) return send(res, 502, { error: `Kev request failed (${r.status})`, detail: r.out, ms: r.ms });
+    return send(res, 200, { ...r.out, ms: r.ms });
+  }
   if (!TYPESAFE_API_KEY) return send(res, 503, { error: 'TYPESAFE_API_KEY is empty in .env' });
   const { state, questions } = await readJson(req);
   if (state === undefined || !questions || typeof questions !== 'object') {
@@ -345,12 +405,14 @@ createServer(async (req, res) => {
         mode: 'local',
         recording: recordings.recording,
         dictionaryWritable: true,
-        stt: Boolean(ELEVENLABS_API_KEY),
+        stt: SORTER || Boolean(ELEVENLABS_API_KEY),
+        sttProvider: SORTER ? 'parakeet' : 'elevenlabs',
         tts: Boolean(ELEVENLABS_API_KEY),
-        jev: Boolean(TYPESAFE_API_KEY),
-        sttModel: STT_MODEL,
+        jev: SORTER || Boolean(TYPESAFE_API_KEY),
+        emotion: SORTER,
+        sttModel: SORTER ? 'parakeet-tdt-0.6b-v2' : STT_MODEL,
         ttsModel: TTS_MODEL,
-        jevModel: JEV_MODEL,
+        jevModel: SORTER ? KEV_MODEL : JEV_MODEL,
       });
     }
     if (req.method === 'DELETE' && pathname.startsWith('/api/session/')) {
@@ -367,6 +429,8 @@ createServer(async (req, res) => {
       if (!isSameOrigin(req)) return send(res, 403, { error: 'Cross-origin request refused' });
       if (pathname === '/api/stt-token') return await createSttToken(res);
       if (pathname === '/api/decide') return await decide(req, res);
+      if (pathname === '/api/stt') return await transcribe(req, res);
+      if (pathname === '/api/emotion') return await emotion(req, res);
       if (pathname === '/api/tts') return await speak(req, res);
       if (pathname === '/api/trace') return await saveTrace(req, res);
       if (pathname === '/api/consent')

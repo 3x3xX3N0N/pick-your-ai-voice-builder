@@ -35,7 +35,8 @@ import {
 } from './engine.js';
 import { DEFAULTED, screenOf, withDefaults } from './turns.js';
 import { clean, keyterms, learnCorrection, mergeDictionaries } from './hearing.js';
-import { levelOf, startStt } from './stt.js';
+import { levelOf, startStt as startElevenLabs } from './stt.js';
+import { startStt as startParakeet } from './stt-parakeet.js';
 import { createVoice } from './tts.js';
 import { DEFAULT_VOLUME } from './loudness.js';
 import { chunksOf, spokenLine, voiceOfText } from './speech.js';
@@ -2844,6 +2845,9 @@ function syncMicButton(status) {
 }
 
 // One capture at a time: "Stop" also cancels one that is still starting (lifecycle.js).
+// Speech to text: ElevenLabs realtime, or Parakeet on the self-hosted card when the server says so.
+const startStt = async (opts) =>
+  ((await settings)[0]?.sttProvider === 'parakeet' ? startParakeet : startElevenLabs)(opts);
 const mic = createMic({
   start: startStt,
   onStatus: setMicStatus,
